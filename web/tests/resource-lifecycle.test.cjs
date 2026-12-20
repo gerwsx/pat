@@ -17,22 +17,32 @@ function harness() {
     find() { return this; }
     html() { return this; }
     attr() { return this; }
+    collapse() { return this; }
+    empty() { return this; }
+    hide() { return this; }
+    prop() { return this; }
     popover(arg) { this.popoverActive = arg !== 'destroy'; return this; }
     data() { return this.popoverActive; }
     val(value) { return value === undefined ? '' : this; }
   }
   function $(key) { if (key instanceof Element) return key; if (!elements.has(key)) elements.set(key,new Element(key)); return elements.get(key); }
   $.ajax = (...args) => { const req={args, abort(){ this.aborted=true; }}; requests.push(req); return req; };
-  $.getJSON = () => ({done(fn){ fn({}); return this; }, fail(){ return this; }});
+  $.getJSON = (url) => {
+    const req = { args:[url], done(fn){ this.onDone=fn; return this; },
+      fail(fn){ this.onFail=fn; return this; }, abort(){ this.aborted=true; if (this.onFail) this.onFail(); } };
+    requests.push(req); return req;
+  };
   const watches = new Set(); let nextWatch = 0;
   const context = { $, alert(){}, console, setCookie(){}, deleteCookie(){}, navigator:{geolocation:{
     watchPosition(){ const id=nextWatch++; watches.add(id); return id; },
     clearWatch(id){ watches.delete(id); }
   }}, window:{setTimeout(fn){const id=++nextTimer;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);}} };
   vm.createContext(context);
-  function load(file, name) {
+  function load(file, name, dependencies = {}) {
+    Object.assign(context, dependencies);
     const source=fs.readFileSync(path.join(__dirname,'..','src','js','modules',file),'utf8')
-      .replace(/^import .*;\s*$/gm,'').replace('export class ','class ')
+      .replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];?\s*/gm,'')
+      .replace('export class ','class ').replace('export function ', 'function ')
       .replace(/^export \{[^}]+\};?\s*$/gm,'') + `\nglobalThis.${name}=${name};`;
     vm.runInContext(source,context);
     return context[name];
@@ -71,11 +81,12 @@ test('reinitializing the form catalog does not add handlers', () => {
 });
 
 test('late GPS errors do not start watches and watch id zero is cleared', () => {
-  const h=harness(), Geolocation=h.load('geolocation/index.js','Geolocation');
-  const geo=new Geolocation({});geo.onModalShown();const first=h.requests[0];geo.onModalHidden();first.args[0].error();
+  const h=harness(), watchPosition=h.load('position/index.js','watchPosition');
+  const firstWatch=watchPosition(()=>{}), first=h.requests[0];
+  firstWatch.stop();assert.equal(first.aborted,true);first.onFail();
   assert.equal(h.watches.size,0);
-  geo.onModalShown();h.requests[1].args[0].error();assert.equal(h.watches.has(0),true);
-  geo.onModalHidden();assert.equal(h.watches.size,0);
+  const secondWatch=watchPosition(()=>{});h.requests[1].onFail();assert.equal(h.watches.has(0),true);
+  secondWatch.stop();assert.equal(h.watches.size,0);
 });
 
 test('tracked prediction popovers are destroyed and released', () => {
@@ -83,4 +94,35 @@ test('tracked prediction popovers are destroyed and released', () => {
   const popover=new PredictionPopover(), element=new h.Element('row');
   popover.attach(element,{SNR:12});assert.equal(popover.activePopovers.length,1);
   popover.destroyAll();assert.equal(popover.activePopovers.length,0);assert.equal(element.popoverActive,false);
+});
+
+test('gateway refresh ignores replaced and closed requests', () => {
+  const h=harness();
+  const RmslistView=h.load('connect-modal/rmslist-view.js','RmslistView', {
+    PredictionPopover: class { destroyAll() {} },
+    PredictionModal: class { remove() {} },
+    MapView: class { reset() {} },
+  });
+  const view=new RmslistView(), element=h.$('#gateway');
+  view.$els={container:element,tbody:element,modeSearch:element,bandSearch:element,
+    spinner:element,loadMore:element,updateButton:element};
+  view.updateViewButtons=()=>{};
+  view.filterRmslist=()=>{};
+
+  view.updateRmslist();
+  const old=h.requests[0];
+  view.updateRmslist();
+  const current=h.requests[1];
+  assert.equal(old.aborted,true);
+  old.args[0].success([{callsign:'STALE'}]);
+  old.args[0].complete();
+  assert.equal(view.request,current);
+  assert.equal(view.rmslistData.length,0);
+
+  current.args[0].success([{callsign:'CURRENT'}]);
+  assert.equal(view.rmslistData[0].callsign,'CURRENT');
+  view.reset();
+  assert.equal(current.aborted,true);
+  current.args[0].success([{callsign:'LATE'}]);
+  assert.equal(view.rmslistData.length,0);
 });
